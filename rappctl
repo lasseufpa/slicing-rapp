@@ -1,0 +1,523 @@
+#!/usr/bin/env bash
+set -uo pipefail
+
+PROG_NAME="${0##*/}"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+BASE_URL="${RAPP_MANAGER_URL:-}"
+RAPP_MANAGER_HOST="${RAPP_MANAGER_HOST:-10.10.61.41}"
+RAPP_ID="${RAPP_ID:-}"
+APP_DIR="${APP_DIR:-rapp-a1-policy}"
+INSTANCE_ID="${INSTANCE_ID:-}"
+IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-10.10.61.41:32000/rapp-a1}"
+IMAGE_TAG="${IMAGE_TAG:-1.0}"
+DOCKER_BIN="${DOCKER_BIN:-docker}"
+STATE_FILE="${STATE_FILE:-${REPO_ROOT}/.rappctl-state}"
+ACTION=""
+DRY_RUN=0
+WAIT_FOR_DEPLOY=0
+
+resolve_base_url() {
+  if [ -n "${BASE_URL}" ]; then
+    return
+  fi
+
+  if command -v kubectl >/dev/null 2>&1; then
+    local node_port
+    node_port="$(kubectl get svc rappmanager-exposed -n nonrtric \
+      -o jsonpath='{.spec.ports[?(@.port==8080)].nodePort}' 2>/dev/null || true)"
+    if [ -n "$node_port" ] && [ "$node_port" != "null" ]; then
+      BASE_URL="http://${RAPP_MANAGER_HOST}:${node_port}"
+      return
+    fi
+  fi
+
+  BASE_URL="http://${RAPP_MANAGER_HOST}:8080"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: ./rappctl <install|uninstall|update|upgrade> [options]
+
+Manage rApp lifecycle operations against the rAppManager API.
+
+Commands:
+  install    Upload and deploy a new rApp; abort if it already exists.
+  uninstall  Undeploy and delete the instance, then remove the rApp package.
+  update     Build/push the image and create the CSAR package only.
+  upgrade    Update artifacts, uninstall the current rApp, and install the new version.
+
+Options:
+  --base-url URL            rAppManager base URL (default: http://10.10.61.41:<discovered-node-port>, or http://10.10.61.41:8080)
+  --rapp-id ID              rApp identifier to manage (default: app directory name)
+  --app-dir PATH            Path to rApp directory to package (default: rapp-a1-policy)
+  --image-repository NAME   Image repository (default: 10.10.61.41:32000/rapp-a1)
+  --image-tag TAG           Image tag (default: 1.0)
+  --instance-id ID          Existing rApp instance identifier (default: read from state file)
+  --state-file PATH         Resume state file (default: .rappctl-state in repo root)
+  --dry-run                 Print the actions without executing them
+  --wait                    Poll the instance endpoint until deployment is complete
+  -h, --help                Show this help text
+
+Examples:
+  ./rappctl install --base-url http://10.10.61.41:30080 --app-dir rapp-a1-policy --rapp-id rapp-a1-policy
+  ./rappctl update --base-url http://10.10.61.41:30080 --rapp-id rapp-a1-policy
+  ./rappctl uninstall --base-url http://10.10.61.41:30080 --rapp-id rapp-a1-policy
+EOF
+}
+
+fail() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+trim_trailing_slash() {
+  echo "${1%/}"
+}
+
+state_set() {
+  # Set a value in the state file, creating it if necessary
+  # State file contains action, phase, and instance_id for resuming operations
+  local key="$1"
+  local value="$2"
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    return 0
+  fi
+
+  touch "$STATE_FILE" || fail "Unable to create state file: $STATE_FILE"
+  if grep -q "^${key}=" "$STATE_FILE" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${key}=${value}|" "$STATE_FILE"
+  else
+    printf '%s=%s\n' "$key" "$value" >> "$STATE_FILE"
+  fi
+}
+
+state_get() {
+  # Get a value from the state file, if it exists
+  local key="$1"
+  if [ -f "$STATE_FILE" ] && grep -q "^${key}=" "$STATE_FILE" 2>/dev/null; then
+    grep "^${key}=" "$STATE_FILE" | cut -d= -f2- | head -n 1
+  fi
+}
+
+http_status() {
+  curl -sS -o /dev/null -w '%{http_code}' "$1" 2>/dev/null || echo "000"
+}
+
+api_call() {
+  # make an HTTP request to the rAppManager API, optionally in dry-run mode
+  local method="$1"
+  local url="$2"
+  shift 2
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] curl -sS --fail -X $method "$url" $*"
+    return 0
+  fi
+
+  curl -sS --fail --show-error -X "$method" "$url" "$@"
+}
+
+ensure_package() {
+  # Create a CSAR package for the given rApp directory
+  local dir_path="$1"
+  local package_name
+  package_name="$(basename "$dir_path")"
+
+  if [ ! -d "$dir_path" ]; then
+    fail "rApp directory not found: $dir_path"
+  fi
+
+  echo "Packaging $dir_path" >&2
+  (
+    cd "$REPO_ROOT" || exit 1
+    bash ./generate.sh "$dir_path"
+  ) >&2 || fail "Failed to package $dir_path"
+
+  local package_path="$REPO_ROOT/${package_name}.csar"
+  if [ ! -f "$package_path" ]; then
+    fail "Expected package not created: $package_path"
+  fi
+
+  printf '%s\n' "$package_path"
+}
+
+build_image() {
+  local image="${IMAGE_REPOSITORY}:${IMAGE_TAG}"
+
+  echo "Building image ${image}"
+  state_set "phase" "build_image"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] ${DOCKER_BIN} build -t ${image} ${REPO_ROOT}"
+    echo "[dry-run] ${DOCKER_BIN} push ${image}"
+    return 0
+  fi
+
+  command -v "$DOCKER_BIN" >/dev/null 2>&1 || fail "Docker command not found: ${DOCKER_BIN}"
+  "$DOCKER_BIN" build -t "$image" "$REPO_ROOT" || return 1
+  "$DOCKER_BIN" push "$image" || return 1
+  state_set "phase" "image_pushed"
+}
+
+rapp_exists() {
+  local url="${BASE_URL}/rapps/${RAPP_ID}"
+  [ "$(http_status "$url")" = "200" ]
+}
+
+instance_exists() {
+  local url="${BASE_URL}/rapps/${RAPP_ID}/instance/${INSTANCE_ID}"
+  [ "$(http_status "$url")" = "200" ]
+}
+
+ensure_rapp_uploaded() {
+  local package_path="$1"
+
+  if rapp_exists; then
+    fail "Cannot install rApp ${RAPP_ID}: it already exists"
+  fi
+
+  echo "Uploading rApp package ${package_path}"
+  api_call POST "${BASE_URL}/rapps/${RAPP_ID}" \
+    -H "Content-Type: multipart/form-data" \
+    -F "file=@${package_path}" || return 1
+  state_set "phase" "upload"
+}
+
+prime_rapp() {
+  echo "Priming rApp ${RAPP_ID}"
+  api_call PUT "${BASE_URL}/rapps/${RAPP_ID}" \
+    -H "Content-Type: application/json" \
+    --data '{"primeOrder":"PRIME"}' || return 1
+  state_set "phase" "prime"
+}
+
+deprime_rapp() {
+  if ! rapp_exists; then
+    echo "rApp ${RAPP_ID} not found; skipping deprime"
+    return 0
+  fi
+
+  echo "Depriming rApp ${RAPP_ID}"
+  api_call PUT "${BASE_URL}/rapps/${RAPP_ID}" \
+    -H "Content-Type: application/json" \
+    --data '{"primeOrder":"DEPRIME"}' || return 1
+  state_set "phase" "deprime"
+}
+
+create_instance() {
+  if [ -n "$INSTANCE_ID" ] && instance_exists; then
+    echo "Instance ${INSTANCE_ID} already exists"
+    return 0
+  fi
+
+  echo "Creating instance"
+  local response
+  response="$(api_call POST "${BASE_URL}/rapps/${RAPP_ID}/instance" \
+    -H "Content-Type: application/json" \
+    --data "{\"acm\":{\"instance\": \"k8s-instance\"}}")" || return 1
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    return 0
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    fail "jq is required to read rappInstanceId from the create-instance response"
+  fi
+
+  INSTANCE_ID="$(printf '%s' "$response" | jq -r '.rappInstanceId // empty')"
+  if [ -z "$INSTANCE_ID" ]; then
+    fail "rAppManager create-instance response did not contain rappInstanceId"
+  fi
+
+  state_set "instance_id" "$INSTANCE_ID"
+  state_set "phase" "create_instance"
+  echo "Created instance ${INSTANCE_ID}"
+}
+
+deploy_instance() {
+  echo "Deploying instance ${INSTANCE_ID}"
+  api_call PUT "${BASE_URL}/rapps/${RAPP_ID}/instance/${INSTANCE_ID}" \
+    -H "Content-Type: application/json" \
+    --data '{"deployOrder":"DEPLOY"}' || return 1
+  state_set "phase" "deploy"
+}
+
+undeploy_instance() {
+  if ! instance_exists; then
+    echo "Instance ${INSTANCE_ID} not found; skipping undeploy"
+    return 0
+  fi
+
+  echo "Undeploying instance ${INSTANCE_ID}"
+  api_call PUT "${BASE_URL}/rapps/${RAPP_ID}/instance/${INSTANCE_ID}" \
+    -H "Content-Type: application/json" \
+    --data '{"deployOrder":"UNDEPLOY"}' || return 1
+  state_set "phase" "undeploy"
+}
+
+delete_instance() {
+  if ! instance_exists; then
+    echo "Instance ${INSTANCE_ID} not found; skipping delete"
+    return 0
+  fi
+
+  echo "Deleting instance ${INSTANCE_ID}"
+  api_call DELETE "${BASE_URL}/rapps/${RAPP_ID}/instance/${INSTANCE_ID}" || return 1
+  state_set "phase" "delete_instance"
+}
+
+delete_rapp() {
+  if ! rapp_exists; then
+    echo "rApp ${RAPP_ID} not found; skipping delete"
+    return 0
+  fi
+
+  echo "Deleting rApp ${RAPP_ID}"
+  api_call DELETE "${BASE_URL}/rapps/${RAPP_ID}" || return 1
+  state_set "phase" "delete_rapp"
+}
+
+wait_for_status() {
+  local url="${BASE_URL}/rapps/${RAPP_ID}/instance/${INSTANCE_ID}"
+  local status
+  local attempts=0
+  local max_attempts=30
+
+  while [ "$attempts" -lt "$max_attempts" ]; do
+    status="$(curl -sS -o /tmp/rappctl-instance.json -w '%{http_code}' "$url" 2>/dev/null || echo 000)"
+    if [ "$status" = "200" ]; then
+      if grep -q '"status"' /tmp/rappctl-instance.json 2>/dev/null; then
+        if grep -E -q '"status"\s*:\s*"(Running|Deployed|ACTIVE|ready|completed)"' /tmp/rappctl-instance.json 2>/dev/null; then
+          echo "Instance ${INSTANCE_ID} is in a stable state"
+          return 0
+        fi
+      fi
+    fi
+    attempts=$((attempts + 1))
+    echo "Waiting for ${INSTANCE_ID} to reach a stable state (${attempts}/${max_attempts})..."
+    sleep 5
+  done
+
+  fail "Timed out waiting for ${INSTANCE_ID} to be ready"
+}
+
+run_install() {
+  local phase package_path
+  phase="$(state_get "phase")"
+  [ "$DRY_RUN" -eq 1 ] && phase=""
+
+  if [ "$ACTION" = "install" ] && { [ -z "$phase" ] || [ "$phase" = "done" ]; } && rapp_exists; then
+    fail "Cannot install rApp ${RAPP_ID}: it already exists"
+  fi
+
+  package_path="${REPO_ROOT}/$(basename "$APP_DIR").csar"
+  if [ "$phase" = "" ] || [ "$phase" = "done" ] || [ "$phase" = "build_image" ]; then
+    package_path="$(ensure_package "$APP_DIR")" || return 1
+    state_set "phase" "package"
+    phase="package"
+  elif [ "$phase" = "install_pending" ]; then
+    phase="package"
+  fi
+  if [ "$phase" = "package" ]; then
+    ensure_rapp_uploaded "$package_path" || return 1
+    phase="upload"
+  fi
+  if [ "$phase" = "upload" ]; then
+    prime_rapp || return 1
+    phase="prime"
+  fi
+  if [ "$phase" = "prime" ]; then
+    create_instance || return 1
+    phase="create_instance"
+  fi
+  if [ "$phase" = "create_instance" ]; then
+    deploy_instance || return 1
+    phase="deploy"
+  fi
+  state_set "phase" "done"
+  if [ "$WAIT_FOR_DEPLOY" -eq 1 ]; then
+    wait_for_status
+  fi
+  echo "Install complete for ${RAPP_ID}"
+}
+
+run_uninstall() {
+  local phase
+  phase="$(state_get "phase")"
+  [ "$DRY_RUN" -eq 1 ] && phase=""
+
+  if [ -z "$phase" ] || [ "$phase" = "done" ] || [ "$phase" = "update_done" ]; then
+    undeploy_instance || return 1
+    phase="undeploy"
+  fi
+  if [ "$phase" = "undeploy" ]; then
+    delete_instance || return 1
+    phase="delete_instance"
+  fi
+  if [ "$phase" = "delete_instance" ]; then
+    deprime_rapp || return 1
+    phase="deprime"
+  fi
+  if [ "$phase" = "deprime" ]; then
+    delete_rapp || return 1
+    phase="delete_rapp"
+  fi
+  state_set "phase" "uninstall_done"
+  echo "Uninstall complete for ${RAPP_ID}"
+}
+
+run_update() {
+  local phase package_path
+  phase="$(state_get "phase")"
+  [ "$DRY_RUN" -eq 1 ] && phase=""
+
+  if [ "$phase" = "" ] || [ "$phase" = "done" ]; then
+    build_image || return 1
+    phase="image_pushed"
+  fi
+  if [ "$phase" = "image_pushed" ]; then
+    package_path="$(ensure_package "$APP_DIR")" || return 1
+    [ -f "$package_path" ] || fail "Expected package not created: $package_path"
+    state_set "phase" "update_done"
+  fi
+  echo "Update complete for ${RAPP_ID}"
+}
+
+run_upgrade() {
+  local phase
+  phase="$(state_get "phase")"
+  [ "$DRY_RUN" -eq 1 ] && phase=""
+  if [ -z "$phase" ] || [ "$phase" = "done" ] || [ "$phase" = "build_image" ] || [ "$phase" = "image_pushed" ]; then
+    run_update || return 1
+    phase="$(state_get "phase")"
+  fi
+  if [ "$phase" = "update_done" ] || [ "$phase" = "undeploy" ] || [ "$phase" = "delete_instance" ] || [ "$phase" = "deprime" ] || [ "$phase" = "delete_rapp" ]; then
+    run_uninstall || return 1
+    phase="$(state_get "phase")"
+  fi
+  if [ "$phase" = "uninstall_done" ]; then
+    state_set "phase" "install_pending"
+    run_install || return 1
+  elif [ "$phase" = "install_pending" ] || [ "$phase" = "package" ] || [ "$phase" = "upload" ] || [ "$phase" = "prime" ] || [ "$phase" = "create_instance" ] || [ "$phase" = "deploy" ]; then
+    run_install || return 1
+  fi
+}
+
+parse_args() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      install|uninstall|update|upgrade)
+        ACTION="$1"
+        ;;
+      --base-url)
+        [ "$#" -lt 2 ] && fail "Missing value for --base-url"
+        BASE_URL="$(trim_trailing_slash "$2")"
+        shift
+        ;;
+      --rapp-id)
+        [ "$#" -lt 2 ] && fail "Missing value for --rapp-id"
+        RAPP_ID="$2"
+        shift
+        ;;
+      --app-dir)
+        [ "$#" -lt 2 ] && fail "Missing value for --app-dir"
+        APP_DIR="$2"
+        shift
+        ;;
+      --image-repository)
+        [ "$#" -lt 2 ] && fail "Missing value for --image-repository"
+        IMAGE_REPOSITORY="$2"
+        shift
+        ;;
+      --image-tag)
+        [ "$#" -lt 2 ] && fail "Missing value for --image-tag"
+        IMAGE_TAG="$2"
+        shift
+        ;;
+      --instance-id)
+        [ "$#" -lt 2 ] && fail "Missing value for --instance-id"
+        INSTANCE_ID="$2"
+        shift
+        ;;
+      --state-file)
+        [ "$#" -lt 2 ] && fail "Missing value for --state-file"
+        STATE_FILE="$2"
+        shift
+        ;;
+      --dry-run)
+        DRY_RUN=1
+        ;;
+      --wait)
+        WAIT_FOR_DEPLOY=1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        fail "Unknown argument: $1"
+        ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  local previous_action
+
+  parse_args "$@"
+  resolve_base_url
+
+  if [ -z "$ACTION" ]; then
+    usage
+    exit 1
+  fi
+
+  if [ -z "$RAPP_ID" ]; then
+    RAPP_ID="$(basename "$APP_DIR")"
+  fi
+
+  if [ -z "$INSTANCE_ID" ]; then
+    INSTANCE_ID="$(state_get "instance_id")"
+  fi
+
+  case "$APP_DIR" in
+    /*) ;;
+    *) APP_DIR="${REPO_ROOT}/${APP_DIR}" ;;
+  esac
+
+  BASE_URL="$(trim_trailing_slash "$BASE_URL")"
+  previous_action="$(state_get "action")"
+  if [ "$previous_action" != "$ACTION" ]; then
+    state_set "phase" ""
+  elif [ "$(state_get "phase")" = "done" ] || \
+       [ "$(state_get "phase")" = "uninstall_done" ] || \
+       [ "$(state_get "phase")" = "update_done" ]; then
+    state_set "phase" ""
+  fi
+  state_set "action" "$ACTION"
+  state_set "rapp_id" "$RAPP_ID"
+  state_set "instance_id" "$INSTANCE_ID"
+  state_set "base_url" "$BASE_URL"
+
+  case "$ACTION" in
+    install)
+      run_install
+      ;;
+    uninstall)
+      run_uninstall
+      ;;
+    update)
+      run_update
+      ;;
+    upgrade)
+      run_upgrade
+      ;;
+    *)
+      fail "Unsupported action: $ACTION"
+      ;;
+  esac
+}
+
+main "$@"
