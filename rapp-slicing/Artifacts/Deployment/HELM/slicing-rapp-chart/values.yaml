@@ -15,21 +15,21 @@
 #  ============LICENSE_END=================================================
 #
 
-# Default values for energy-saving.
+# Default values for slicing-rapp.
 # This is a YAML-formatted file.
 # Declare variables to be passed into your templates.
 
 replicaCount: 1
 
 image:
-  repository: 10.10.61.41:32000/rapp-a1
+  repository: 10.10.61.41:32000/rapp-slicing
   pullPolicy: Always
   # Overrides the image tag whose default is the chart appVersion.
   tag: "1.0"
 
 imagePullSecrets: []
-nameOverride: "energy-saving-rapp"
-fullnameOverride: "energy-saving-rapp"
+nameOverride: "slicing-rapp"
+fullnameOverride: "slicing-rapp"
 
 serviceAccount:
   # Specifies whether a service account should be created

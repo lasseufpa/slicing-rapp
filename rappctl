@@ -7,9 +7,9 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BASE_URL="${RAPP_MANAGER_URL:-}"
 RAPP_MANAGER_HOST="${RAPP_MANAGER_HOST:-10.10.61.41}"
 RAPP_ID="${RAPP_ID:-}"
-APP_DIR="${APP_DIR:-rapp-a1-policy}"
+APP_DIR="${APP_DIR:-rapp-slicing}"
 INSTANCE_ID="${INSTANCE_ID:-}"
-IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-10.10.61.41:32000/rapp-a1}"
+IMAGE_REPOSITORY="${IMAGE_REPOSITORY:-10.10.61.41:32000/rapp-slicing}"
 IMAGE_TAG="${IMAGE_TAG:-1.0}"
 DOCKER_BIN="${DOCKER_BIN:-docker}"
 STATE_FILE="${STATE_FILE:-${REPO_ROOT}/.rappctl-state}"
@@ -50,8 +50,8 @@ Commands:
 Options:
   --base-url URL            rAppManager base URL (default: http://10.10.61.41:<discovered-node-port>, or http://10.10.61.41:8080)
   --rapp-id ID              rApp identifier to manage (default: app directory name)
-  --app-dir PATH            Path to rApp directory to package (default: rapp-a1-policy)
-  --image-repository NAME   Image repository (default: 10.10.61.41:32000/rapp-a1)
+  --app-dir PATH            Path to rApp directory to package (default: rapp-slicing)
+  --image-repository NAME   Image repository (default: 10.10.61.41:32000/rapp-slicing)
   --image-tag TAG           Image tag (default: 1.0)
   --instance-id ID          Existing rApp instance identifier (default: read from state file)
   --state-file PATH         Resume state file (default: .rappctl-state in repo root)
@@ -60,9 +60,9 @@ Options:
   -h, --help                Show this help text
 
 Examples:
-  ./rappctl install --base-url http://10.10.61.41:30080 --app-dir rapp-a1-policy --rapp-id rapp-a1-policy
-  ./rappctl update --base-url http://10.10.61.41:30080 --rapp-id rapp-a1-policy
-  ./rappctl uninstall --base-url http://10.10.61.41:30080 --rapp-id rapp-a1-policy
+  ./rappctl install --base-url http://10.10.61.41:30080 --app-dir rapp-slicing --rapp-id rapp-slicing
+  ./rappctl update --base-url http://10.10.61.41:30080 --rapp-id rapp-slicing
+  ./rappctl uninstall --base-url http://10.10.61.41:30080 --rapp-id rapp-slicing
 EOF
 }
 

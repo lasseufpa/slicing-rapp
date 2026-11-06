@@ -20,16 +20,16 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "energy-saving.fullname" . }}
+  name: {{ include "slicing-rapp.fullname" . }}
   labels:
-    {{- include "energy-saving.labels" . | nindent 4 }}
+    {{- include "slicing-rapp.labels" . | nindent 4 }}
 spec:
   {{- if not .Values.autoscaling.enabled }}
   replicas: {{ .Values.replicaCount }}
   {{- end }}
   selector:
     matchLabels:
-      {{- include "energy-saving.selectorLabels" . | nindent 6 }}
+      {{- include "slicing-rapp.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       {{- with .Values.podAnnotations }}
@@ -37,13 +37,13 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       labels:
-        {{- include "energy-saving.selectorLabels" . | nindent 8 }}
+        {{- include "slicing-rapp.selectorLabels" . | nindent 8 }}
     spec:
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      serviceAccountName: {{ include "energy-saving.serviceAccountName" . }}
+      serviceAccountName: {{ include "slicing-rapp.serviceAccountName" . }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -85,7 +85,7 @@ spec:
       volumes:
         - name: config
           configMap:
-              name: {{ include "energy-saving.name" . }}-configmap
+              name: {{ include "slicing-rapp.name" . }}-configmap
               defaultMode: 0755
               items:
                 - key: config.json

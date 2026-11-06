@@ -20,9 +20,9 @@
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "energy-saving.fullname" . }}
+  name: {{ include "slicing-rapp.fullname" . }}
   labels:
-    {{- include "energy-saving.labels" . | nindent 4 }}
+    {{- include "slicing-rapp.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.service.type }}
   ports:
@@ -31,4 +31,4 @@ spec:
       protocol: TCP
       name: http
   selector:
-    {{- include "energy-saving.selectorLabels" . | nindent 4 }}
+    {{- include "slicing-rapp.selectorLabels" . | nindent 4 }}

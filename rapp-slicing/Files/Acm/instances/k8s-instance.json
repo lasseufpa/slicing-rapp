@@ -14,12 +14,12 @@
       "properties": {
         "chart": {
           "chartId": {
-            "name": "energy-saving-rapp",
+            "name": "slicing-rapp",
               "version": "0.2.16"
           },
           "namespace": "nonrtric",
-          "releaseName": "energy-saving-rapp",
-          "podName": "energy-saving-rapp",
+          "releaseName": "slicing-rapp",
+          "podName": "slicing-rapp",
           "repository": {
             "repoName": "local",
             "address": "http://10.10.61.41:32085"
