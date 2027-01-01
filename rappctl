@@ -24,7 +24,7 @@ resolve_base_url() {
 
   if command -v kubectl >/dev/null 2>&1; then
     local node_port
-    node_port="$(kubectl get svc rappmanager-exposed -n nonrtric \
+    node_port="$(kubectl get svc rappmanager -n nonrtric \
       -o jsonpath='{.spec.ports[?(@.port==8080)].nodePort}' 2>/dev/null || true)"
     if [ -n "$node_port" ] && [ "$node_port" != "null" ]; then
       BASE_URL="http://${RAPP_MANAGER_HOST}:${node_port}"
